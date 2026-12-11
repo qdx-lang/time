@@ -1,0 +1,125 @@
+const system_page_size = 4096
+
+fn two_digits(n: i64) -> bytes {
+  if n < 10 { "0" ++ n.to_text() } else { n.to_text() }
+}
+
+fn format_elapsed_clock(ns: i64) -> bytes {
+  let centis = (ns + 5000000) / 10000000;
+  let total_secs = centis / 100;
+  let cc = centis % 100;
+  let hours = total_secs / 3600;
+  let mins = (total_secs % 3600) / 60;
+  let secs = total_secs % 60;
+  if hours > 0 {
+    hours.to_text() ++ ":" ++ two_digits(mins) ++ ":" ++ two_digits(secs) ++ "." ++ two_digits(cc)
+  } else {
+    mins.to_text() ++ ":" ++ two_digits(secs) ++ "." ++ two_digits(cc)
+  }
+}
+test format_elapsed_clock_matches_gnu_time {
+  format_elapsed_clock(4850000000) == "0:04.85"
+    and format_elapsed_clock(65030000000) == "1:05.03"
+    and format_elapsed_clock(3723400000000) == "1:02:03.40"
+}
+
+fn format_seconds(ns: i64) -> bytes {
+  format_fixed(ns, 1000000000, 2)
+}
+
+fn cpu_percent_text(s: sample) -> bytes {
+  if s.wall_ns <= 0 { "?" }
+  else {
+    let pct = ((s.user_ns + s.sys_ns) * 100 + s.wall_ns / 2) / s.wall_ns;
+    pct.to_text() ++ "%"
+  }
+}
+test cpu_percent_text_computes_rounded_percent {
+  let s = sample(wall_ns: 1000000000, user_ns: 950000000, sys_ns: 40000000, peak_bytes: 0,
+    minor_faults: 0, major_faults: 0, swaps: 0, fs_inputs: 0, fs_outputs: 0,
+    messages_sent: 0, messages_received: 0, signals: 0, voluntary_switches: 0, involuntary_switches: 0, status: 0);
+  cpu_percent_text(s) == "99%"
+}
+
+fn format_specifier(code: u8, cmd: bytes, s: sample) -> bytes {
+  if code == 'E' { format_elapsed_clock(s.wall_ns) }
+  else if code == 'e' { format_seconds(s.wall_ns) }
+  else if code == 'U' { format_seconds(s.user_ns) }
+  else if code == 'S' { format_seconds(s.sys_ns) }
+  else if code == 'P' { cpu_percent_text(s) }
+  else if code == 'M' { (s.peak_bytes / 1024).to_text() }
+  else if code == 'R' { s.minor_faults.to_text() }
+  else if code == 'F' { s.major_faults.to_text() }
+  else if code == 'W' { s.swaps.to_text() }
+  else if code == 'I' { s.fs_inputs.to_text() }
+  else if code == 'O' { s.fs_outputs.to_text() }
+  else if code == 's' { s.messages_sent.to_text() }
+  else if code == 'r' { s.messages_received.to_text() }
+  else if code == 'k' { s.signals.to_text() }
+  else if code == 'w' { s.voluntary_switches.to_text() }
+  else if code == 'c' { s.involuntary_switches.to_text() }
+  else if code == 'Z' { system_page_size.to_text() }
+  else if code == 'x' { s.status.to_text() }
+  else if code == 'C' { cmd }
+  else if code == '%' { "%" }
+  else { "?" }
+}
+
+fn expand_format(fmt: bytes, idx: i64, cmd: bytes, s: sample, acc: bytes) -> bytes {
+  if idx >= fmt.len() { acc } else {
+    let b = fmt.byte_at(idx);
+    if b == '%' and idx + 1 < fmt.len() {
+      expand_format(fmt, idx + 2, cmd, s, acc ++ format_specifier(fmt.byte_at(idx + 1), cmd, s))
+    } else if b == '\\' and idx + 1 < fmt.len() {
+      let next = fmt.byte_at(idx + 1);
+      let piece = if next == 'n' { "\n" } else if next == 't' { "\t" } else if next == '\\' { "\\" } else { fmt.slice(idx, idx + 2) };
+      expand_format(fmt, idx + 2, cmd, s, acc ++ piece)
+    } else {
+      expand_format(fmt, idx + 1, cmd, s, acc ++ fmt.slice(idx, idx + 1))
+    }
+  }
+}
+
+fn format_gnu_pattern(fmt: bytes, cmd: bytes, s: sample) -> bytes {
+  expand_format(fmt, 0, cmd, s, "") ++ "\n"
+}
+test format_gnu_pattern_expands_specifiers_and_escapes {
+  let s = sample(wall_ns: 1250000000, user_ns: 1000000000, sys_ns: 200000000, peak_bytes: 16384,
+    minor_faults: 9, major_faults: 1, swaps: 0, fs_inputs: 2, fs_outputs: 3,
+    messages_sent: 0, messages_received: 0, signals: 0, voluntary_switches: 4, involuntary_switches: 5, status: 0);
+  format_gnu_pattern("%e %U %S %P %M %R %F %w %c %x\\t%%", "prog", s)
+    == "1.25 1.00 0.20 96% 16 9 1 4 5 0\t%\n"
+}
+
+fn format_posix(s: sample) -> bytes {
+  "real " ++ format_seconds(s.wall_ns) ++ "\n"
+    ++ "user " ++ format_seconds(s.user_ns) ++ "\n"
+    ++ "sys " ++ format_seconds(s.sys_ns) ++ "\n"
+}
+test format_posix_matches_posix_lines {
+  let s = sample(wall_ns: 250000000, user_ns: 200000000, sys_ns: 50000000, peak_bytes: 0,
+    minor_faults: 0, major_faults: 0, swaps: 0, fs_inputs: 0, fs_outputs: 0,
+    messages_sent: 0, messages_received: 0, signals: 0, voluntary_switches: 0, involuntary_switches: 0, status: 0);
+  format_posix(s) == "real 0.25\nuser 0.20\nsys 0.05\n"
+}
+
+fn format_gnu_verbose(cmd: bytes, s: sample) -> bytes {
+  "\tCommand being timed: \"" ++ cmd ++ "\"\n"
+    ++ "\tUser time (seconds): " ++ format_seconds(s.user_ns) ++ "\n"
+    ++ "\tSystem time (seconds): " ++ format_seconds(s.sys_ns) ++ "\n"
+    ++ "\tPercent of CPU this job got: " ++ cpu_percent_text(s) ++ "\n"
+    ++ "\tElapsed (wall clock) time (h:mm:ss or m:ss): " ++ format_elapsed_clock(s.wall_ns) ++ "\n"
+    ++ "\tMaximum resident set size (kbytes): " ++ (s.peak_bytes / 1024).to_text() ++ "\n"
+    ++ "\tMajor (requiring I/O) page faults: " ++ s.major_faults.to_text() ++ "\n"
+    ++ "\tMinor (reclaiming a frame) page faults: " ++ s.minor_faults.to_text() ++ "\n"
+    ++ "\tVoluntary context switches: " ++ s.voluntary_switches.to_text() ++ "\n"
+    ++ "\tInvoluntary context switches: " ++ s.involuntary_switches.to_text() ++ "\n"
+    ++ "\tSwaps: " ++ s.swaps.to_text() ++ "\n"
+    ++ "\tFile system inputs: " ++ s.fs_inputs.to_text() ++ "\n"
+    ++ "\tFile system outputs: " ++ s.fs_outputs.to_text() ++ "\n"
+    ++ "\tSocket messages sent: " ++ s.messages_sent.to_text() ++ "\n"
+    ++ "\tSocket messages received: " ++ s.messages_received.to_text() ++ "\n"
+    ++ "\tSignals delivered: " ++ s.signals.to_text() ++ "\n"
+    ++ "\tPage size (bytes): " ++ system_page_size.to_text() ++ "\n"
+    ++ "\tExit status: " ++ s.status.to_text() ++ "\n"
+}

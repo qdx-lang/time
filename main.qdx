@@ -1,7 +1,17 @@
-#[about = "Measure wall-clock time, CPU usage, and peak memory of commands."]
+#[about = "GNU time clone with high-precision wall-clock, peak RSS, and interleaved A/B comparison."]
 union time_command {
-  #[about = "Run a command one or more times and report wall-clock, CPU, and peak RSS."]
+  #[about = "Run a command and report wall-clock, CPU, peak RSS, page faults, and context switches."]
   run(
+    #[short = "v", help = "Verbose GNU time -v output with all rusage counters."]
+    verbose: bool,
+    #[short = "p", help = "POSIX format output (real / user / sys)."]
+    portability: bool,
+    #[short = "f", value = "fmt", help = "Custom GNU time format string (%e, %E, %U, %S, %P, %M, %R, %F, %w, %c, %I, %O, %x, %C)."]
+    format: maybe[bytes],
+    #[short = "o", value = "file", help = "Write timing report to file instead of stderr."]
+    output: maybe[bytes],
+    #[short = "a", help = "Append to the -o output file instead of overwriting."]
+    append: bool,
     #[short = "n", default = 1, help = "Number of measured runs."]
     runs: i64,
     #[short = "w", default = 0, help = "Number of warmup runs before measuring."]
@@ -15,6 +25,12 @@ union time_command {
   ),
   #[about = "Compare two commands in interleaved A/B pairs with median, delta, and 95% CI."]
   compare(
+    #[short = "v", help = "Include all rusage rows (major faults, context switches, filesystem I/O)."]
+    verbose: bool,
+    #[short = "o", value = "file", help = "Write comparison table to file instead of stdout."]
+    output: maybe[bytes],
+    #[short = "a", help = "Append to the -o output file instead of overwriting."]
+    append: bool,
     #[short = "n", default = 7, help = "Number of interleaved A/B pairs."]
     runs: i64,
     #[short = "w", default = 1, help = "Number of warmup pairs before measuring."]
@@ -36,6 +52,15 @@ record sample {
   sys_ns: i64,
   peak_bytes: i64,
   minor_faults: i64,
+  major_faults: i64,
+  swaps: i64,
+  fs_inputs: i64,
+  fs_outputs: i64,
+  messages_sent: i64,
+  messages_received: i64,
+  signals: i64,
+  voluntary_switches: i64,
+  involuntary_switches: i64,
   status: i64
 }
 
@@ -46,6 +71,24 @@ fn maybe_pin(pin_cpu: maybe[i64]) -> i64 using (io) {
       ok(_) => 0,
       err(_) => panic("failed to pin to cpu " ++ core.to_text())
     }
+  }
+}
+
+fn emit_report(text: bytes, output: maybe[bytes], append: bool, to_stderr: bool) -> i64 using (io) {
+  match output {
+    missing() => if to_stderr { print_error(text) } else { print(text) },
+    found(path) => {
+      let existing = if append { read_file@std/io(path).unwrap_or("") } else { "" };
+      write_file@std/io(path, existing ++ text, mode_plain@std/io).unwrap();
+      0
+    }
+  }
+}
+
+fn join_args(xs: list[bytes], acc: bytes) -> bytes {
+  match xs {
+    nil() => acc,
+    cons(head, tail) => join_args(tail, if acc.len() == 0 { head } else { acc ++ " " ++ head })
   }
 }
 
@@ -60,6 +103,15 @@ fn measure_once(program: bytes, args: list[bytes], quiet: bool) -> sample using 
     sys_ns: usage.system_microseconds * 1000,
     peak_bytes: usage.peak_memory_bytes,
     minor_faults: usage.minor_faults,
+    major_faults: usage.major_faults,
+    swaps: usage.swaps,
+    fs_inputs: usage.fs_inputs,
+    fs_outputs: usage.fs_outputs,
+    messages_sent: usage.messages_sent,
+    messages_received: usage.messages_received,
+    signals: usage.signals,
+    voluntary_switches: usage.voluntary_switches,
+    involuntary_switches: usage.involuntary_switches,
     status: usage.status)
 }
 
@@ -85,14 +137,23 @@ fn last_status(xs: list[sample], fallback: i64) -> i64 {
   }
 }
 
-fn report_single(s: sample) -> i64 using (io) {
-  print("wall     " ++ format_ns(s.wall_ns) ++ "\n");
-  print("user     " ++ format_ns(s.user_ns) ++ "\n");
-  print("sys      " ++ format_ns(s.sys_ns) ++ "\n");
-  print("peak     " ++ format_bytes(s.peak_bytes) ++ "\n");
-  print("faults   " ++ format_commas(s.minor_faults) ++ " minor\n");
-  print("exit     " ++ s.status.to_text() ++ "\n");
-  s.status
+fn median_sample(xs: list[sample]) -> sample {
+  sample(
+    wall_ns: summarize(xs.mapped(|s| s.wall_ns)).median,
+    user_ns: summarize(xs.mapped(|s| s.user_ns)).median,
+    sys_ns: summarize(xs.mapped(|s| s.sys_ns)).median,
+    peak_bytes: summarize(xs.mapped(|s| s.peak_bytes)).median,
+    minor_faults: summarize(xs.mapped(|s| s.minor_faults)).median,
+    major_faults: summarize(xs.mapped(|s| s.major_faults)).median,
+    swaps: summarize(xs.mapped(|s| s.swaps)).median,
+    fs_inputs: summarize(xs.mapped(|s| s.fs_inputs)).median,
+    fs_outputs: summarize(xs.mapped(|s| s.fs_outputs)).median,
+    messages_sent: summarize(xs.mapped(|s| s.messages_sent)).median,
+    messages_received: summarize(xs.mapped(|s| s.messages_received)).median,
+    signals: summarize(xs.mapped(|s| s.signals)).median,
+    voluntary_switches: summarize(xs.mapped(|s| s.voluntary_switches)).median,
+    involuntary_switches: summarize(xs.mapped(|s| s.involuntary_switches)).median,
+    status: last_status(xs, 0))
 }
 
 fn cpu_note(pin_cpu: maybe[i64]) -> bytes {
@@ -102,20 +163,33 @@ fn cpu_note(pin_cpu: maybe[i64]) -> bytes {
   }
 }
 
-fn report_multi(xs: list[sample], warmup: i64, pin_cpu: maybe[i64]) -> i64 using (io) {
+fn format_single_default(s: sample) -> bytes {
+  "wall     " ++ format_ns(s.wall_ns) ++ "  (" ++ cpu_percent_text(s) ++ " CPU)\n"
+    ++ "user     " ++ format_ns(s.user_ns) ++ "\n"
+    ++ "sys      " ++ format_ns(s.sys_ns) ++ "\n"
+    ++ "peak     " ++ format_bytes(s.peak_bytes) ++ "\n"
+    ++ "faults   " ++ format_commas(s.minor_faults) ++ " minor, " ++ format_commas(s.major_faults) ++ " major\n"
+    ++ "csw      " ++ format_commas(s.voluntary_switches) ++ " vol, " ++ format_commas(s.involuntary_switches) ++ " invol\n"
+    ++ "exit     " ++ s.status.to_text() ++ "\n"
+}
+
+fn format_multi_default(xs: list[sample], warmup: i64, pin_cpu: maybe[i64]) -> bytes {
   let wall = summarize(xs.mapped(|s| s.wall_ns));
   let user = summarize(xs.mapped(|s| s.user_ns));
   let sys = summarize(xs.mapped(|s| s.sys_ns));
   let peak = summarize(xs.mapped(|s| s.peak_bytes));
-  let faults = summarize(xs.mapped(|s| s.minor_faults));
-  print("runs     " ++ xs.len().to_text() ++ " (warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n");
-  print("wall     " ++ format_ns(wall.median) ++ "  median  (IQR " ++ format_ns(wall.iqr)
-    ++ ", min " ++ format_ns(wall.min) ++ ", max " ++ format_ns(wall.max) ++ ")\n");
-  print("user     " ++ format_ns(user.median) ++ "  median\n");
-  print("sys      " ++ format_ns(sys.median) ++ "  median\n");
-  print("peak     " ++ format_bytes(peak.median) ++ "  median  (max " ++ format_bytes(peak.max) ++ ")\n");
-  print("faults   " ++ format_commas(faults.median) ++ " minor  median\n");
-  last_status(xs, 0)
+  let minor = summarize(xs.mapped(|s| s.minor_faults));
+  let major = summarize(xs.mapped(|s| s.major_faults));
+  let vcsw = summarize(xs.mapped(|s| s.voluntary_switches));
+  let icsw = summarize(xs.mapped(|s| s.involuntary_switches));
+  "runs     " ++ xs.len().to_text() ++ " (warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n"
+    ++ "wall     " ++ format_ns(wall.median) ++ "  median  (IQR " ++ format_ns(wall.iqr)
+    ++ ", min " ++ format_ns(wall.min) ++ ", max " ++ format_ns(wall.max) ++ ")\n"
+    ++ "user     " ++ format_ns(user.median) ++ "  median\n"
+    ++ "sys      " ++ format_ns(sys.median) ++ "  median\n"
+    ++ "peak     " ++ format_bytes(peak.median) ++ "  median  (max " ++ format_bytes(peak.max) ++ ")\n"
+    ++ "faults   " ++ format_commas(minor.median) ++ " minor, " ++ format_commas(major.median) ++ " major  median\n"
+    ++ "csw      " ++ format_commas(vcsw.median) ++ " vol, " ++ format_commas(icsw.median) ++ " invol  median\n"
 }
 
 record ab_samples { a: list[sample], b: list[sample] }
@@ -145,25 +219,25 @@ fn measure_pairs(remaining: i64, idx: i64, pa: bytes, aa: list[bytes], pb: bytes
   }
 }
 
-fn print_compare_row(label: bytes, xs_a: list[i64], xs_b: list[i64], fmt: fn(i64) -> bytes,
-  low_word: bytes, high_word: bytes) -> i64 using (io) {
+fn compare_row_text(label: bytes, xs_a: list[i64], xs_b: list[i64], fmt: fn(i64) -> bytes,
+  low_word: bytes, high_word: bytes) -> bytes {
   let sa = summarize(xs_a);
   let sb = summarize(xs_b);
   let ci = compute_ratio_ci(paired_ratios(xs_a, xs_b, []));
-  print(pad_right(label, 10)
+  pad_right(label, 10)
     ++ pad_left(fmt(sa.median), 13)
     ++ pad_left(fmt(sb.median), 13)
     ++ pad_left(format_delta_pct(sa.median, sb.median), 10)
     ++ pad_left(format_ratio(ci.median_ppm), 10)
     ++ pad_left(format_ci(ci), 18)
-    ++ "  " ++ verdict_of(ci, low_word, high_word) ++ "\n");
-  0
+    ++ "  " ++ verdict_of(ci, low_word, high_word) ++ "\n"
 }
 
-fn run_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, command: list[bytes]) -> i64 using (io) {
+fn run_cmd(verbose: bool, portability: bool, fmt: maybe[bytes], output: maybe[bytes], append: bool,
+  runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, command: list[bytes]) -> i64 using (io) {
   match command {
     nil() => {
-      print("usage: time run [-n N] [-w W] [--pin-cpu CORE] [-q] -- <command> [args...]\n");
+      print_error("usage: time run [-v] [-p] [-f FMT] [-o FILE] [-a] [-n N] [-w W] [--pin-cpu CORE] [-q] -- <command> [args...]\n");
       1
     },
     cons(program, args) => {
@@ -171,39 +245,53 @@ fn run_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, command: li
       run_warmups(warmup, program, args, quiet);
       let n = if runs < 1 { 1 } else { runs };
       let xs = run_measured(n, program, args, quiet, []);
-      match xs {
-        nil() => 1,
-        cons(only, rest) => match rest {
-          nil() => report_single(only),
-          cons(_, _) => report_multi(xs, warmup, pin_cpu)
-        }
-      }
+      let cmd_text = join_args(command, "");
+      let med = median_sample(xs);
+      let report = match fmt {
+        found(pattern) => format_gnu_pattern(pattern, cmd_text, med),
+        missing() =>
+          if verbose { format_gnu_verbose(cmd_text, med) }
+          else if portability { format_posix(med) }
+          else if xs.len() == 1 { format_single_default(med) }
+          else { format_multi_default(xs, warmup, pin_cpu) }
+      };
+      emit_report(report, output, append, true);
+      med.status
     }
   }
 }
 
-fn compare_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, cmd_a: bytes, cmd_b: bytes) -> i64 using (io) {
+fn compare_cmd(verbose: bool, output: maybe[bytes], append: bool, runs: i64, warmup: i64,
+  pin_cpu: maybe[i64], quiet: bool, cmd_a: bytes, cmd_b: bytes) -> i64 using (io) {
   let parts_a = split_command(cmd_a);
   let parts_b = split_command(cmd_b);
   match parts_a {
-    nil() => { print("error: command A is empty\n"); 1 },
+    nil() => { print_error("error: command A is empty\n"); 1 },
     cons(pa, aa) => match parts_b {
-      nil() => { print("error: command B is empty\n"); 1 },
+      nil() => { print_error("error: command B is empty\n"); 1 },
       cons(pb, ab) => {
         maybe_pin(pin_cpu);
         let n = if runs < 1 { 1 } else { runs };
         warmup_pairs(warmup, pa, aa, pb, ab, quiet);
         let res = measure_pairs(n, 0, pa, aa, pb, ab, quiet, ab_samples(a: [], b: []));
-        print("compare (" ++ n.to_text() ++ " interleaved pairs, warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n");
-        print("  A: " ++ cmd_a ++ "\n");
-        print("  B: " ++ cmd_b ++ "\n\n");
-        print(pad_right("metric", 10) ++ pad_left("A (median)", 13) ++ pad_left("B (median)", 13)
-          ++ pad_left("delta", 10) ++ pad_left("ratio", 10) ++ pad_left("95% CI", 18) ++ "  verdict\n");
-        print_compare_row("wall", res.a.mapped(|s| s.wall_ns), res.b.mapped(|s| s.wall_ns), format_ns, "faster", "slower");
-        print_compare_row("user", res.a.mapped(|s| s.user_ns), res.b.mapped(|s| s.user_ns), format_ns, "faster", "slower");
-        print_compare_row("sys", res.a.mapped(|s| s.sys_ns), res.b.mapped(|s| s.sys_ns), format_ns, "faster", "slower");
-        print_compare_row("peak", res.a.mapped(|s| s.peak_bytes), res.b.mapped(|s| s.peak_bytes), format_bytes, "smaller", "larger");
-        print_compare_row("faults", res.a.mapped(|s| s.minor_faults), res.b.mapped(|s| s.minor_faults), format_commas, "fewer", "more");
+        let header = "compare (" ++ n.to_text() ++ " interleaved pairs, warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n"
+          ++ "  A: " ++ cmd_a ++ "\n"
+          ++ "  B: " ++ cmd_b ++ "\n\n"
+          ++ pad_right("metric", 10) ++ pad_left("A (median)", 13) ++ pad_left("B (median)", 13)
+          ++ pad_left("delta", 10) ++ pad_left("ratio", 10) ++ pad_left("95% CI", 18) ++ "  verdict\n";
+        let core_rows = compare_row_text("wall", res.a.mapped(|s| s.wall_ns), res.b.mapped(|s| s.wall_ns), format_ns, "faster", "slower")
+          ++ compare_row_text("user", res.a.mapped(|s| s.user_ns), res.b.mapped(|s| s.user_ns), format_ns, "faster", "slower")
+          ++ compare_row_text("sys", res.a.mapped(|s| s.sys_ns), res.b.mapped(|s| s.sys_ns), format_ns, "faster", "slower")
+          ++ compare_row_text("peak", res.a.mapped(|s| s.peak_bytes), res.b.mapped(|s| s.peak_bytes), format_bytes, "smaller", "larger")
+          ++ compare_row_text("faults", res.a.mapped(|s| s.minor_faults), res.b.mapped(|s| s.minor_faults), format_commas, "fewer", "more");
+        let extra_rows = if not verbose { "" } else {
+          compare_row_text("major", res.a.mapped(|s| s.major_faults), res.b.mapped(|s| s.major_faults), format_commas, "fewer", "more")
+            ++ compare_row_text("vol_csw", res.a.mapped(|s| s.voluntary_switches), res.b.mapped(|s| s.voluntary_switches), format_commas, "fewer", "more")
+            ++ compare_row_text("inv_csw", res.a.mapped(|s| s.involuntary_switches), res.b.mapped(|s| s.involuntary_switches), format_commas, "fewer", "more")
+            ++ compare_row_text("fs_in", res.a.mapped(|s| s.fs_inputs), res.b.mapped(|s| s.fs_inputs), format_commas, "fewer", "more")
+            ++ compare_row_text("fs_out", res.a.mapped(|s| s.fs_outputs), res.b.mapped(|s| s.fs_outputs), format_commas, "fewer", "more")
+        };
+        emit_report(header ++ core_rows ++ extra_rows, output, append, false);
         0
       }
     }
@@ -212,7 +300,9 @@ fn compare_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, cmd_a: 
 
 fn main() -> i64 {
   match parsed_command@std/cli[time_command]("time") {
-    run(runs, warmup, pin_cpu, quiet, command) => run_cmd(runs, warmup, pin_cpu, quiet, command),
-    compare(runs, warmup, pin_cpu, quiet, a, b) => compare_cmd(runs, warmup, pin_cpu, quiet, a, b)
+    run(verbose, portability, fmt, output, append, runs, warmup, pin_cpu, quiet, command) =>
+      run_cmd(verbose, portability, fmt, output, append, runs, warmup, pin_cpu, quiet, command),
+    compare(verbose, output, append, runs, warmup, pin_cpu, quiet, a, b) =>
+      compare_cmd(verbose, output, append, runs, warmup, pin_cpu, quiet, a, b)
   }
 }
