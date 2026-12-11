@@ -1,0 +1,37 @@
+#[about = "Measure wall-clock time, CPU usage, and peak memory of commands."]
+union time_command {
+  #[about = "Run a command and report elapsed wall-clock time, CPU time, and peak RSS."]
+  run(
+    #[after_dash, help = "Command and arguments to measure."]
+    command: list[bytes]
+  )
+}
+
+fn format_duration_ms(microseconds: i64) -> bytes {
+  let ms = microseconds / 1000;
+  let tenths = (microseconds % 1000) / 100;
+  ms.to_text() ++ "." ++ tenths.to_text() ++ " ms"
+}
+test format_duration_ms_formats_milliseconds_with_tenths {
+  format_duration_ms(0) == "0.0 ms"
+    and format_duration_ms(12500) == "12.5 ms"
+    and format_duration_ms(1000000) == "1000.0 ms"
+}
+
+fn main() -> i64 {
+  match parsed_command@std/cli[time_command]("time") {
+    run(command) => match command {
+      nil() => {
+        print("usage: time run -- <command> [args...]\n");
+        1
+      },
+      cons(program, args) => {
+        let usage = run_program_measured@std/process(program, args, "", "").unwrap();
+        print("cpu " ++ format_duration_ms(usage.cpu_microseconds)
+          ++ "  minor_faults " ++ usage.minor_faults.to_text()
+          ++ "  exit " ++ usage.status.to_text() ++ "\n");
+        usage.status
+      }
+    }
+  }
+}
