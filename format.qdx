@@ -1,0 +1,138 @@
+fn repeat_spaces(n: i64, acc: bytes) -> bytes {
+  if n <= 0 { acc } else { repeat_spaces(n - 1, acc ++ " ") }
+}
+
+fn pad_left(text: bytes, width: i64) -> bytes {
+  if text.len() >= width { text } else { repeat_spaces(width - text.len(), "") ++ text }
+}
+
+fn pad_right(text: bytes, width: i64) -> bytes {
+  if text.len() >= width { text } else { text ++ repeat_spaces(width - text.len(), "") }
+}
+test pad_aligns_left_and_right {
+  pad_left("hi", 5) == "   hi" and pad_right("hi", 5) == "hi   "
+}
+
+fn format_commas_pos(text: bytes) -> bytes {
+  let n = text.len();
+  if n <= 3 { text }
+  else { format_commas_pos(text.slice(0, n - 3)) ++ "," ++ text.slice(n - 3, n) }
+}
+
+fn format_commas(n: i64) -> bytes {
+  if n < 0 { "-" ++ format_commas_pos((-n).to_text()) }
+  else { format_commas_pos(n.to_text()) }
+}
+test format_commas_groups_digits {
+  format_commas(0) == "0" and format_commas(149120) == "149,120"
+}
+
+fn format_fixed(num: i64, den: i64, decimals: i64) -> bytes {
+  if den <= 0 { "-" } else {
+    let scale = if decimals == 1 { 10 } else if decimals == 2 { 100 } else { 1000 };
+    let v = (num * scale + den / 2) / den;
+    let whole = v / scale;
+    let frac = v % scale;
+    let frac_text = frac.to_text();
+    let pad = decimals - frac_text.len();
+    let zeros = if pad <= 0 { "" } else if pad == 1 { "0" } else { "00" };
+    whole.to_text() ++ "." ++ zeros ++ frac_text
+  }
+}
+test format_fixed_rounds_and_pads_zeros {
+  format_fixed(1005, 1000, 3) == "1.005"
+    and format_fixed(1250, 1000, 2) == "1.25"
+    and format_fixed(15, 10, 1) == "1.5"
+}
+
+fn format_ns(ns: i64) -> bytes {
+  if ns < 1000 { ns.to_text() ++ " ns" }
+  else if ns < 1000000 { format_fixed(ns, 1000, 1) ++ " us" }
+  else if ns < 1000000000 { format_fixed(ns, 1000000, 1) ++ " ms" }
+  else { format_fixed(ns, 1000000000, 2) ++ " s" }
+}
+test format_ns_picks_appropriate_unit {
+  format_ns(500) == "500 ns"
+    and format_ns(12500) == "12.5 us"
+    and format_ns(42300000) == "42.3 ms"
+    and format_ns(4850000000) == "4.85 s"
+}
+
+fn format_bytes(b: i64) -> bytes {
+  if b < 1024 { b.to_text() ++ " B" }
+  else if b < 1024 * 1024 { format_fixed(b, 1024, 1) ++ " KiB" }
+  else if b < 1024 * 1024 * 1024 { format_fixed(b, 1024 * 1024, 1) ++ " MiB" }
+  else { format_fixed(b, 1024 * 1024 * 1024, 2) ++ " GiB" }
+}
+test format_bytes_picks_appropriate_unit {
+  format_bytes(512) == "512 B"
+    and format_bytes(4096) == "4.0 KiB"
+    and format_bytes(582 * 1024 * 1024) == "582.0 MiB"
+}
+
+fn format_ratio(ppm: i64) -> bytes {
+  if ppm <= 0 { "-" } else { format_fixed(ppm, ratio_scale, 3) ++ "x" }
+}
+test format_ratio_formats_three_decimals {
+  format_ratio(984000) == "0.984x" and format_ratio(1258000) == "1.258x"
+}
+
+fn format_delta_pct(a: i64, b: i64) -> bytes {
+  if a <= 0 { "-" } else {
+    let diff = b - a;
+    if diff == 0 { "0.0%" }
+    else if diff > 0 { "+" ++ format_fixed(diff * 100, a, 1) ++ "%" }
+    else { "-" ++ format_fixed((-diff) * 100, a, 1) ++ "%" }
+  }
+}
+test format_delta_pct_formats_signed_percent {
+  format_delta_pct(1000, 900) == "-10.0%"
+    and format_delta_pct(1000, 1150) == "+15.0%"
+    and format_delta_pct(1000, 1000) == "0.0%"
+}
+
+fn format_ci(ci: ratio_ci) -> bytes {
+  if ci.lo_ppm <= 0 { "-" }
+  else { "[" ++ format_fixed(ci.lo_ppm, ratio_scale, 3) ++ ", " ++ format_fixed(ci.hi_ppm, ratio_scale, 3) ++ "]" }
+}
+
+fn verdict_of(ci: ratio_ci, low_word: bytes, high_word: bytes) -> bytes {
+  if ci.lo_ppm <= 0 { "-" }
+  else if ci.hi_ppm < ratio_scale { low_word }
+  else if ci.lo_ppm > ratio_scale { high_word }
+  else { "same" }
+}
+test verdict_of_checks_ci_against_one {
+  verdict_of(ratio_ci(median_ppm: 900000, lo_ppm: 880000, hi_ppm: 920000), "faster", "slower") == "faster"
+    and verdict_of(ratio_ci(median_ppm: 1100000, lo_ppm: 1050000, hi_ppm: 1150000), "faster", "slower") == "slower"
+    and verdict_of(ratio_ci(median_ppm: 1000000, lo_ppm: 980000, hi_ppm: 1020000), "faster", "slower") == "same"
+}
+
+fn is_space(b: u8) -> bool { b == ' ' or b == '\t' or b == '\n' or b == 13 }
+
+fn split_cmd_scan(text: bytes, idx: i64, quote: u8, cur: bytes, has_cur: bool, acc: list[bytes]) -> list[bytes] {
+  if idx >= text.len() {
+    (if has_cur { cons(head: cur, tail: acc) } else { acc }).reversed()
+  } else {
+    let b = text.byte_at(idx);
+    if quote != 0 {
+      if b == quote { split_cmd_scan(text, idx + 1, 0, cur, true, acc) }
+      else { split_cmd_scan(text, idx + 1, quote, cur ++ text.slice(idx, idx + 1), true, acc) }
+    } else if b == '\'' or b == '"' {
+      split_cmd_scan(text, idx + 1, b, cur, true, acc)
+    } else if is_space(b) {
+      let next_acc = if has_cur { cons(head: cur, tail: acc) } else { acc };
+      split_cmd_scan(text, idx + 1, 0, "", false, next_acc)
+    } else {
+      split_cmd_scan(text, idx + 1, 0, cur ++ text.slice(idx, idx + 1), true, acc)
+    }
+  }
+}
+
+fn split_command(text: bytes) -> list[bytes] {
+  split_cmd_scan(text, 0, 0, "", false, [])
+}
+test split_command_handles_spaces_and_quotes {
+  split_command("qdx build compiler -o \"build/my out\"") == ["qdx", "build", "compiler", "-o", "build/my out"]
+    and split_command("  echo   'hello world' ") == ["echo", "hello world"]
+}

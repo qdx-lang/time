@@ -1,37 +1,218 @@
 #[about = "Measure wall-clock time, CPU usage, and peak memory of commands."]
 union time_command {
-  #[about = "Run a command and report elapsed wall-clock time, CPU time, and peak RSS."]
+  #[about = "Run a command one or more times and report wall-clock, CPU, and peak RSS."]
   run(
+    #[short = "n", default = 1, help = "Number of measured runs."]
+    runs: i64,
+    #[short = "w", default = 0, help = "Number of warmup runs before measuring."]
+    warmup: i64,
+    #[value = "core", help = "Pin runs to this CPU core."]
+    pin_cpu: maybe[i64],
+    #[short = "q", help = "Redirect child stdout and stderr to /dev/null."]
+    quiet: bool,
     #[after_dash, help = "Command and arguments to measure."]
     command: list[bytes]
+  ),
+  #[about = "Compare two commands in interleaved A/B pairs with median, delta, and 95% CI."]
+  compare(
+    #[short = "n", default = 7, help = "Number of interleaved A/B pairs."]
+    runs: i64,
+    #[short = "w", default = 1, help = "Number of warmup pairs before measuring."]
+    warmup: i64,
+    #[value = "core", help = "Pin runs to this CPU core."]
+    pin_cpu: maybe[i64],
+    #[short = "q", help = "Redirect child stdout and stderr to /dev/null."]
+    quiet: bool,
+    #[positional, help = "Baseline command A (quote if it has arguments)."]
+    a: bytes,
+    #[positional, help = "Candidate command B (quote if it has arguments)."]
+    b: bytes
   )
 }
 
-fn format_duration_ms(microseconds: i64) -> bytes {
-  let ms = microseconds / 1000;
-  let tenths = (microseconds % 1000) / 100;
-  ms.to_text() ++ "." ++ tenths.to_text() ++ " ms"
+record sample {
+  wall_ns: i64,
+  user_ns: i64,
+  sys_ns: i64,
+  peak_bytes: i64,
+  minor_faults: i64,
+  status: i64
 }
-test format_duration_ms_formats_milliseconds_with_tenths {
-  format_duration_ms(0) == "0.0 ms"
-    and format_duration_ms(12500) == "12.5 ms"
-    and format_duration_ms(1000000) == "1000.0 ms"
+
+fn maybe_pin(pin_cpu: maybe[i64]) -> i64 using (io) {
+  match pin_cpu {
+    missing() => 0,
+    found(core) => match pinned_to_cpu@std/sys/process(core) {
+      ok(_) => 0,
+      err(_) => panic("failed to pin to cpu " ++ core.to_text())
+    }
+  }
+}
+
+fn measure_once(program: bytes, args: list[bytes], quiet: bool) -> sample using (io) {
+  let sink = if quiet { "/dev/null" } else { "" };
+  let t0 = monotonic_nanoseconds@std/sys/clock();
+  let usage = run_program_measured@std/process(program, args, sink, sink).unwrap();
+  let wall = monotonic_nanoseconds@std/sys/clock() - t0;
+  sample(
+    wall_ns: if wall < 0 { 0 } else { wall },
+    user_ns: usage.user_microseconds * 1000,
+    sys_ns: usage.system_microseconds * 1000,
+    peak_bytes: usage.peak_memory_bytes,
+    minor_faults: usage.minor_faults,
+    status: usage.status)
+}
+
+fn run_warmups(remaining: i64, program: bytes, args: list[bytes], quiet: bool) -> i64 using (io) {
+  if remaining <= 0 { 0 } else {
+    measure_once(program, args, quiet);
+    run_warmups(remaining - 1, program, args, quiet)
+  }
+}
+
+fn run_measured(remaining: i64, program: bytes, args: list[bytes], quiet: bool, acc: list[sample])
+  -> list[sample] using (io) {
+  if remaining <= 0 { acc.reversed() } else {
+    let s = measure_once(program, args, quiet);
+    run_measured(remaining - 1, program, args, quiet, cons(head: s, tail: acc))
+  }
+}
+
+fn last_status(xs: list[sample], fallback: i64) -> i64 {
+  match xs {
+    nil() => fallback,
+    cons(head, tail) => last_status(tail, head.status)
+  }
+}
+
+fn report_single(s: sample) -> i64 using (io) {
+  print("wall     " ++ format_ns(s.wall_ns) ++ "\n");
+  print("user     " ++ format_ns(s.user_ns) ++ "\n");
+  print("sys      " ++ format_ns(s.sys_ns) ++ "\n");
+  print("peak     " ++ format_bytes(s.peak_bytes) ++ "\n");
+  print("faults   " ++ format_commas(s.minor_faults) ++ " minor\n");
+  print("exit     " ++ s.status.to_text() ++ "\n");
+  s.status
+}
+
+fn cpu_note(pin_cpu: maybe[i64]) -> bytes {
+  match pin_cpu {
+    missing() => "",
+    found(core) => ", cpu " ++ core.to_text()
+  }
+}
+
+fn report_multi(xs: list[sample], warmup: i64, pin_cpu: maybe[i64]) -> i64 using (io) {
+  let wall = summarize(xs.mapped(|s| s.wall_ns));
+  let user = summarize(xs.mapped(|s| s.user_ns));
+  let sys = summarize(xs.mapped(|s| s.sys_ns));
+  let peak = summarize(xs.mapped(|s| s.peak_bytes));
+  let faults = summarize(xs.mapped(|s| s.minor_faults));
+  print("runs     " ++ xs.len().to_text() ++ " (warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n");
+  print("wall     " ++ format_ns(wall.median) ++ "  median  (IQR " ++ format_ns(wall.iqr)
+    ++ ", min " ++ format_ns(wall.min) ++ ", max " ++ format_ns(wall.max) ++ ")\n");
+  print("user     " ++ format_ns(user.median) ++ "  median\n");
+  print("sys      " ++ format_ns(sys.median) ++ "  median\n");
+  print("peak     " ++ format_bytes(peak.median) ++ "  median  (max " ++ format_bytes(peak.max) ++ ")\n");
+  print("faults   " ++ format_commas(faults.median) ++ " minor  median\n");
+  last_status(xs, 0)
+}
+
+record ab_samples { a: list[sample], b: list[sample] }
+
+fn warmup_pairs(remaining: i64, pa: bytes, aa: list[bytes], pb: bytes, ab: list[bytes], quiet: bool)
+  -> i64 using (io) {
+  if remaining <= 0 { 0 } else {
+    measure_once(pa, aa, quiet);
+    measure_once(pb, ab, quiet);
+    warmup_pairs(remaining - 1, pa, aa, pb, ab, quiet)
+  }
+}
+
+fn measure_pairs(remaining: i64, idx: i64, pa: bytes, aa: list[bytes], pb: bytes, ab: list[bytes],
+  quiet: bool, acc: ab_samples) -> ab_samples using (io) {
+  if remaining <= 0 { ab_samples(a: acc.a.reversed(), b: acc.b.reversed()) } else {
+    let pair = if idx % 2 == 0 {
+      let sa = measure_once(pa, aa, quiet);
+      let sb = measure_once(pb, ab, quiet);
+      ab_samples(a: cons(head: sa, tail: acc.a), b: cons(head: sb, tail: acc.b))
+    } else {
+      let sb = measure_once(pb, ab, quiet);
+      let sa = measure_once(pa, aa, quiet);
+      ab_samples(a: cons(head: sa, tail: acc.a), b: cons(head: sb, tail: acc.b))
+    };
+    measure_pairs(remaining - 1, idx + 1, pa, aa, pb, ab, quiet, pair)
+  }
+}
+
+fn print_compare_row(label: bytes, xs_a: list[i64], xs_b: list[i64], fmt: fn(i64) -> bytes,
+  low_word: bytes, high_word: bytes) -> i64 using (io) {
+  let sa = summarize(xs_a);
+  let sb = summarize(xs_b);
+  let ci = compute_ratio_ci(paired_ratios(xs_a, xs_b, []));
+  print(pad_right(label, 10)
+    ++ pad_left(fmt(sa.median), 13)
+    ++ pad_left(fmt(sb.median), 13)
+    ++ pad_left(format_delta_pct(sa.median, sb.median), 10)
+    ++ pad_left(format_ratio(ci.median_ppm), 10)
+    ++ pad_left(format_ci(ci), 18)
+    ++ "  " ++ verdict_of(ci, low_word, high_word) ++ "\n");
+  0
+}
+
+fn run_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, command: list[bytes]) -> i64 using (io) {
+  match command {
+    nil() => {
+      print("usage: time run [-n N] [-w W] [--pin-cpu CORE] [-q] -- <command> [args...]\n");
+      1
+    },
+    cons(program, args) => {
+      maybe_pin(pin_cpu);
+      run_warmups(warmup, program, args, quiet);
+      let n = if runs < 1 { 1 } else { runs };
+      let xs = run_measured(n, program, args, quiet, []);
+      match xs {
+        nil() => 1,
+        cons(only, rest) => match rest {
+          nil() => report_single(only),
+          cons(_, _) => report_multi(xs, warmup, pin_cpu)
+        }
+      }
+    }
+  }
+}
+
+fn compare_cmd(runs: i64, warmup: i64, pin_cpu: maybe[i64], quiet: bool, cmd_a: bytes, cmd_b: bytes) -> i64 using (io) {
+  let parts_a = split_command(cmd_a);
+  let parts_b = split_command(cmd_b);
+  match parts_a {
+    nil() => { print("error: command A is empty\n"); 1 },
+    cons(pa, aa) => match parts_b {
+      nil() => { print("error: command B is empty\n"); 1 },
+      cons(pb, ab) => {
+        maybe_pin(pin_cpu);
+        let n = if runs < 1 { 1 } else { runs };
+        warmup_pairs(warmup, pa, aa, pb, ab, quiet);
+        let res = measure_pairs(n, 0, pa, aa, pb, ab, quiet, ab_samples(a: [], b: []));
+        print("compare (" ++ n.to_text() ++ " interleaved pairs, warmup " ++ warmup.to_text() ++ cpu_note(pin_cpu) ++ ")\n");
+        print("  A: " ++ cmd_a ++ "\n");
+        print("  B: " ++ cmd_b ++ "\n\n");
+        print(pad_right("metric", 10) ++ pad_left("A (median)", 13) ++ pad_left("B (median)", 13)
+          ++ pad_left("delta", 10) ++ pad_left("ratio", 10) ++ pad_left("95% CI", 18) ++ "  verdict\n");
+        print_compare_row("wall", res.a.mapped(|s| s.wall_ns), res.b.mapped(|s| s.wall_ns), format_ns, "faster", "slower");
+        print_compare_row("user", res.a.mapped(|s| s.user_ns), res.b.mapped(|s| s.user_ns), format_ns, "faster", "slower");
+        print_compare_row("sys", res.a.mapped(|s| s.sys_ns), res.b.mapped(|s| s.sys_ns), format_ns, "faster", "slower");
+        print_compare_row("peak", res.a.mapped(|s| s.peak_bytes), res.b.mapped(|s| s.peak_bytes), format_bytes, "smaller", "larger");
+        print_compare_row("faults", res.a.mapped(|s| s.minor_faults), res.b.mapped(|s| s.minor_faults), format_commas, "fewer", "more");
+        0
+      }
+    }
+  }
 }
 
 fn main() -> i64 {
   match parsed_command@std/cli[time_command]("time") {
-    run(command) => match command {
-      nil() => {
-        print("usage: time run -- <command> [args...]\n");
-        1
-      },
-      cons(program, args) => {
-        let usage = run_program_measured@std/process(program, args, "", "").unwrap();
-        print("cpu " ++ format_duration_ms(usage.cpu_microseconds)
-          ++ "  minor_faults " ++ usage.minor_faults.to_text()
-          ++ "  exit " ++ usage.status.to_text() ++ "\n");
-        usage.status
-      }
-    }
+    run(runs, warmup, pin_cpu, quiet, command) => run_cmd(runs, warmup, pin_cpu, quiet, command),
+    compare(runs, warmup, pin_cpu, quiet, a, b) => compare_cmd(runs, warmup, pin_cpu, quiet, a, b)
   }
 }

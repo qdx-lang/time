@@ -1,0 +1,139 @@
+const ratio_scale = 1000000
+
+record summary {
+  median: i64,
+  iqr: i64,
+  min: i64,
+  max: i64
+}
+
+record ratio_ci {
+  median_ppm: i64,
+  lo_ppm: i64,
+  hi_ppm: i64
+}
+
+fn at_i64(xs: list[i64], idx: i64) -> i64 {
+  match xs {
+    nil() => 0,
+    cons(head, tail) => if idx <= 0 { head } else { at_i64(tail, idx - 1) }
+  }
+}
+test at_i64_reads_index_or_zero {
+  at_i64([10, 20, 30], 0) == 10
+    and at_i64([10, 20, 30], 2) == 30
+    and at_i64([10, 20, 30], 5) == 0
+}
+
+fn insert_sorted(x: i64, xs: list[i64]) -> list[i64] {
+  match xs {
+    nil() => [x],
+    cons(head, tail) =>
+      if x <= head { cons(head: x, tail: xs) }
+      else { cons(head: head, tail: insert_sorted(x, tail)) }
+  }
+}
+
+fn sorted_i64(xs: list[i64]) -> list[i64] {
+  match xs {
+    nil() => [],
+    cons(head, tail) => insert_sorted(head, sorted_i64(tail))
+  }
+}
+test sorted_i64_orders_ascending {
+  sorted_i64([5, 1, 4, 2, 3]) == [1, 2, 3, 4, 5]
+    and sorted_i64([]) == []
+}
+
+fn median_sorted(xs: list[i64]) -> i64 {
+  let n = xs.len();
+  if n == 0 { 0 }
+  else if n % 2 == 1 { at_i64(xs, n / 2) }
+  else { (at_i64(xs, n / 2 - 1) + at_i64(xs, n / 2)) / 2 }
+}
+test median_sorted_handles_odd_and_even {
+  median_sorted([10, 20, 30]) == 20
+    and median_sorted([10, 20, 30, 40]) == 25
+    and median_sorted([]) == 0
+}
+
+fn summarize(xs: list[i64]) -> summary {
+  let s = sorted_i64(xs);
+  let n = s.len();
+  if n == 0 { summary(median: 0, iqr: 0, min: 0, max: 0) }
+  else {
+    let q1 = at_i64(s, n / 4);
+    let q3 = at_i64(s, (3 * n) / 4);
+    summary(median: median_sorted(s), iqr: q3 - q1, min: at_i64(s, 0), max: at_i64(s, n - 1))
+  }
+}
+test summarize_computes_median_iqr_min_max {
+  summarize([50, 10, 40, 20, 30]) == summary(median: 30, iqr: 20, min: 10, max: 50)
+}
+
+fn paired_ratio_ppm(a: i64, b: i64) -> i64 {
+  if a <= 0 {
+    if b <= 0 { ratio_scale } else { 0 }
+  } else { b * ratio_scale / a }
+}
+test paired_ratio_ppm_computes_b_over_a {
+  paired_ratio_ppm(1000, 900) == 900000
+    and paired_ratio_ppm(1000, 1250) == 1250000
+    and paired_ratio_ppm(0, 0) == 1000000
+}
+
+fn paired_ratios(xs_a: list[i64], xs_b: list[i64], acc: list[i64]) -> list[i64] {
+  match xs_a {
+    nil() => acc.reversed(),
+    cons(a, ta) => match xs_b {
+      nil() => acc.reversed(),
+      cons(b, tb) => {
+        let r = paired_ratio_ppm(a, b);
+        let next = if r > 0 { cons(head: r, tail: acc) } else { acc };
+        paired_ratios(ta, tb, next)
+      }
+    }
+  }
+}
+test paired_ratios_pairs_elements {
+  paired_ratios([100, 200], [90, 220], []) == [900000, 1100000]
+}
+
+fn ci_lower_index(n: i64) -> i64 {
+  let root = isqrt(n * 10000);
+  let margin = (196 * root + 19999) / 20000;
+  let idx = n / 2 - margin;
+  if idx < 0 { 0 } else { idx }
+}
+
+fn isqrt_step(n: i64, x: i64) -> i64 {
+  if x <= 0 { 0 } else {
+    let next = (x + n / x) / 2;
+    if next >= x { x } else { isqrt_step(n, next) }
+  }
+}
+
+fn isqrt(n: i64) -> i64 {
+  if n <= 0 { 0 } else { isqrt_step(n, n) }
+}
+test isqrt_finds_integer_square_root {
+  isqrt(0) == 0 and isqrt(1) == 1 and isqrt(9) == 3 and isqrt(10) == 3 and isqrt(10000) == 100
+}
+
+fn compute_ratio_ci(ratios: list[i64]) -> ratio_ci {
+  let s = sorted_i64(ratios);
+  let n = s.len();
+  if n == 0 { ratio_ci(median_ppm: 0, lo_ppm: 0, hi_ppm: 0) }
+  else if n == 1 {
+    let v = at_i64(s, 0);
+    ratio_ci(median_ppm: v, lo_ppm: v, hi_ppm: v)
+  } else {
+    let lo_idx = ci_lower_index(n);
+    let hi_idx = n - 1 - lo_idx;
+    ratio_ci(median_ppm: median_sorted(s), lo_ppm: at_i64(s, lo_idx), hi_ppm: at_i64(s, hi_idx))
+  }
+}
+test compute_ratio_ci_returns_ordered_bounds {
+  let ci = compute_ratio_ci([980000, 990000, 1000000, 1010000, 1020000]);
+  ci.median_ppm == 1000000 and ci.lo_ppm <= ci.median_ppm and ci.median_ppm <= ci.hi_ppm
+}
