@@ -1,0 +1,274 @@
+record run_options {
+  verbose: bool,
+  portability: bool,
+  format: maybe[bytes],
+  output: maybe[bytes],
+  append: bool,
+  quiet: bool,
+  silent: bool,
+  runs: i64,
+  warmup: i64,
+  pin_cpu: maybe[i64],
+  command: list[bytes]
+}
+
+record compare_options {
+  verbose: bool,
+  output: maybe[bytes],
+  append: bool,
+  silent: bool,
+  runs: i64,
+  warmup: i64,
+  pin_cpu: maybe[i64],
+  cmd_a: bytes,
+  cmd_b: bytes
+}
+
+union parsed_cli {
+  cli_run(opts: run_options),
+  cli_compare(opts: compare_options),
+  cli_help(),
+  cli_version(),
+  cli_error(message: bytes)
+}
+
+fn default_run_options() -> run_options {
+  run_options(verbose: false, portability: false, format: missing(), output: missing(),
+    append: false, quiet: false, silent: false, runs: 1, warmup: 0, pin_cpu: missing(), command: [])
+}
+
+fn parse_pos_int(flag: bytes, text: bytes) -> result[i64, bytes] {
+  match text.parse() {
+    ok(n) => ok(value: n),
+    err(_) => err(error: "invalid integer for " ++ flag ++ ": " ++ text)
+  }
+}
+
+fn take_opt_value(rest: list[bytes], flag: bytes) -> result[part[bytes, list[bytes]], bytes] {
+  match rest {
+    nil() => err(error: "option " ++ flag ++ " requires an argument"),
+    cons(val, tail) => ok(value: part(value: val, state: tail))
+  }
+}
+
+fn parse_short_cluster(cluster: bytes, idx: i64, rest: list[bytes], opts: run_options) -> parsed_cli {
+  if idx >= cluster.len() { parse_run_args(rest, opts) } else {
+    let ch = cluster.byte_at(idx);
+    let tail_text = cluster.slice(idx + 1, cluster.len());
+    if ch == 'v' { parse_short_cluster(cluster, idx + 1, rest, opts with { verbose: true }) }
+    else if ch == 'p' { parse_short_cluster(cluster, idx + 1, rest, opts with { portability: true }) }
+    else if ch == 'a' { parse_short_cluster(cluster, idx + 1, rest, opts with { append: true }) }
+    else if ch == 'q' { parse_short_cluster(cluster, idx + 1, rest, opts with { quiet: true }) }
+    else if ch == 'V' { cli_version() }
+    else if ch == 'h' { cli_help() }
+    else if ch == 'f' {
+      if tail_text.len() > 0 { parse_run_args(rest, opts with { format: found(value: tail_text) }) }
+      else {
+        match take_opt_value(rest, "-f") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => parse_run_args(p.state, opts with { format: found(value: p.value) })
+        }
+      }
+    } else if ch == 'o' {
+      if tail_text.len() > 0 { parse_run_args(rest, opts with { output: found(value: tail_text) }) }
+      else {
+        match take_opt_value(rest, "-o") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => parse_run_args(p.state, opts with { output: found(value: p.value) })
+        }
+      }
+    } else if ch == 'n' {
+      let got = if tail_text.len() > 0 { ok(value: part(value: tail_text, state: rest)) } else { take_opt_value(rest, "-n") };
+      match got {
+        err(msg) => cli_error(message: msg),
+        ok(p) => match parse_pos_int("-n", p.value) {
+          err(msg) => cli_error(message: msg),
+          ok(n) => parse_run_args(p.state, opts with { runs: n })
+        }
+      }
+    } else if ch == 'w' {
+      let got = if tail_text.len() > 0 { ok(value: part(value: tail_text, state: rest)) } else { take_opt_value(rest, "-w") };
+      match got {
+        err(msg) => cli_error(message: msg),
+        ok(p) => match parse_pos_int("-w", p.value) {
+          err(msg) => cli_error(message: msg),
+          ok(w) => parse_run_args(p.state, opts with { warmup: w })
+        }
+      }
+    } else {
+      cli_error(message: "unknown option: -" ++ cluster.slice(idx, idx + 1))
+    }
+  }
+}
+
+fn parse_run_args(args: list[bytes], opts: run_options) -> parsed_cli {
+  match args {
+    nil() => cli_run(opts: opts),
+    cons(head, tail) =>
+      if head == "--" { cli_run(opts: opts with { command: tail }) }
+      else if head == "--verbose" { parse_run_args(tail, opts with { verbose: true }) }
+      else if head == "--portability" { parse_run_args(tail, opts with { portability: true }) }
+      else if head == "--append" { parse_run_args(tail, opts with { append: true }) }
+      else if head == "--quiet" { parse_run_args(tail, opts with { quiet: true }) }
+      else if head == "--silent" { parse_run_args(tail, opts with { silent: true }) }
+      else if head == "--version" { cli_version() }
+      else if head == "--help" { cli_help() }
+      else if head == "--format" {
+        match take_opt_value(tail, "--format") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => parse_run_args(p.state, opts with { format: found(value: p.value) })
+        }
+      } else if head.starts_at("--format=", 0) {
+        parse_run_args(tail, opts with { format: found(value: head.slice(9, head.len())) })
+      } else if head == "--output" {
+        match take_opt_value(tail, "--output") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => parse_run_args(p.state, opts with { output: found(value: p.value) })
+        }
+      } else if head.starts_at("--output=", 0) {
+        parse_run_args(tail, opts with { output: found(value: head.slice(9, head.len())) })
+      } else if head == "--runs" {
+        match take_opt_value(tail, "--runs") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int("--runs", p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(n) => parse_run_args(p.state, opts with { runs: n })
+          }
+        }
+      } else if head.starts_at("--runs=", 0) {
+        match parse_pos_int("--runs", head.slice(7, head.len())) {
+          err(msg) => cli_error(message: msg),
+          ok(n) => parse_run_args(tail, opts with { runs: n })
+        }
+      } else if head == "--warmup" {
+        match take_opt_value(tail, "--warmup") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int("--warmup", p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(w) => parse_run_args(p.state, opts with { warmup: w })
+          }
+        }
+      } else if head.starts_at("--warmup=", 0) {
+        match parse_pos_int("--warmup", head.slice(9, head.len())) {
+          err(msg) => cli_error(message: msg),
+          ok(w) => parse_run_args(tail, opts with { warmup: w })
+        }
+      } else if head == "--pin-cpu" {
+        match take_opt_value(tail, "--pin-cpu") {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int("--pin-cpu", p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(c) => parse_run_args(p.state, opts with { pin_cpu: found(value: c) })
+          }
+        }
+      } else if head.starts_at("--pin-cpu=", 0) {
+        match parse_pos_int("--pin-cpu", head.slice(10, head.len())) {
+          err(msg) => cli_error(message: msg),
+          ok(c) => parse_run_args(tail, opts with { pin_cpu: found(value: c) })
+        }
+      } else if head.starts_at("--", 0) {
+        cli_error(message: "unknown option: " ++ head)
+      } else if head.len() > 1 and head.byte_at(0) == '-' {
+        parse_short_cluster(head, 1, tail, opts)
+      } else {
+        cli_run(opts: opts with { command: args })
+      }
+  }
+}
+
+fn parse_compare_args(args: list[bytes], opts: compare_options, pos: list[bytes]) -> parsed_cli {
+  match args {
+    nil() => {
+      let ps = pos.reversed();
+      match ps {
+        nil() => cli_error(message: "compare expects exactly two command strings: <a> <b>"),
+        cons(a, rest1) => match rest1 {
+          nil() => cli_error(message: "compare expects exactly two command strings: <a> <b>"),
+          cons(b, rest2) => match rest2 {
+            nil() => cli_compare(opts: opts with { cmd_a: a, cmd_b: b }),
+            cons(_, _) => cli_error(message: "compare expects exactly two command strings: <a> <b>")
+          }
+        }
+      }
+    },
+    cons(head, tail) =>
+      if head == "-v" or head == "--verbose" { parse_compare_args(tail, opts with { verbose: true }, pos) }
+      else if head == "-a" or head == "--append" { parse_compare_args(tail, opts with { append: true }, pos) }
+      else if head == "--silent" or head == "-q" { parse_compare_args(tail, opts with { silent: true }, pos) }
+      else if head == "-h" or head == "--help" { cli_help() }
+      else if head == "-o" or head == "--output" {
+        match take_opt_value(tail, head) {
+          err(msg) => cli_error(message: msg),
+          ok(p) => parse_compare_args(p.state, opts with { output: found(value: p.value) }, pos)
+        }
+      } else if head.starts_at("--output=", 0) {
+        parse_compare_args(tail, opts with { output: found(value: head.slice(9, head.len())) }, pos)
+      } else if head == "-n" or head == "--runs" {
+        match take_opt_value(tail, head) {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int(head, p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(n) => parse_compare_args(p.state, opts with { runs: n }, pos)
+          }
+        }
+      } else if head == "-w" or head == "--warmup" {
+        match take_opt_value(tail, head) {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int(head, p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(w) => parse_compare_args(p.state, opts with { warmup: w }, pos)
+          }
+        }
+      } else if head == "--pin-cpu" {
+        match take_opt_value(tail, head) {
+          err(msg) => cli_error(message: msg),
+          ok(p) => match parse_pos_int(head, p.value) {
+            err(msg) => cli_error(message: msg),
+            ok(c) => parse_compare_args(p.state, opts with { pin_cpu: found(value: c) }, pos)
+          }
+        }
+      } else if head.starts_at("--pin-cpu=", 0) {
+        match parse_pos_int("--pin-cpu", head.slice(10, head.len())) {
+          err(msg) => cli_error(message: msg),
+          ok(c) => parse_compare_args(tail, opts with { pin_cpu: found(value: c) }, pos)
+        }
+      } else if head.len() > 1 and head.byte_at(0) == '-' {
+        cli_error(message: "unknown compare option: " ++ head)
+      } else {
+        parse_compare_args(tail, opts, cons(head: head, tail: pos))
+      }
+  }
+}
+
+fn parse_cli(args: list[bytes]) -> parsed_cli {
+  match args {
+    nil() => cli_help(),
+    cons(first, rest) =>
+      if first == "compare" {
+        parse_compare_args(rest, compare_options(verbose: false, output: missing(), append: false,
+          silent: false, runs: 7, warmup: 1, pin_cpu: missing(), cmd_a: "", cmd_b: ""), [])
+      } else if first == "run" {
+        parse_run_args(rest, default_run_options())
+      } else {
+        parse_run_args(args, default_run_options())
+      }
+  }
+}
+test parse_cli_stops_at_command_and_keeps_child_flags {
+  let ok = match parse_cli(["-vq", "-o", "out.txt", "ls", "-la", "-v"]) {
+    cli_run(o) => o.verbose and o.quiet and o.output == found(value: "out.txt") and o.command == ["ls", "-la", "-v"],
+    cli_compare(_) | cli_help() | cli_version() | cli_error(_) => false
+  };
+  ok == true
+}
+test parse_cli_handles_long_equals_and_compare {
+  let ok1 = match parse_cli(["--format=%e", "--pin-cpu=0", "true"]) {
+    cli_run(o) => o.format == found(value: "%e") and o.pin_cpu == found(value: 0) and o.command == ["true"],
+    cli_compare(_) | cli_help() | cli_version() | cli_error(_) => false
+  };
+  let ok2 = match parse_cli(["compare", "-n", "5", "echo a", "echo b"]) {
+    cli_compare(c) => c.runs == 5 and c.cmd_a == "echo a" and c.cmd_b == "echo b",
+    cli_run(_) | cli_help() | cli_version() | cli_error(_) => false
+  };
+  ok1 == true and ok2 == true
+}

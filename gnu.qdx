@@ -1,5 +1,7 @@
 const system_page_size = 4096
 
+const default_gnu_format = "%Uuser %Ssystem %Eelapsed %PCPU (%Xavgtext+%Davgdata %Mmaxresident)k\n%Iinputs+%Ooutputs (%Fmajor+%Rminor)pagefaults %Wswaps"
+
 fn two_digits(n: i64) -> bytes {
   if n < 10 { "0" ++ n.to_text() } else { n.to_text() }
 }
@@ -41,6 +43,18 @@ test cpu_percent_text_computes_rounded_percent {
   cpu_percent_text(s) == "99%"
 }
 
+fn status_notice(status: i64, quiet: bool) -> bytes {
+  if quiet or status == 0 { "" }
+  else if status > 128 { "Command terminated by signal " ++ (status - 128).to_text() ++ "\n" }
+  else { "Command exited with non-zero status " ++ status.to_text() ++ "\n" }
+}
+test status_notice_reports_exit_and_signal_unless_quiet {
+  status_notice(0, false) == ""
+    and status_notice(2, false) == "Command exited with non-zero status 2\n"
+    and status_notice(137, false) == "Command terminated by signal 9\n"
+    and status_notice(2, true) == ""
+}
+
 fn format_specifier(code: u8, cmd: bytes, s: sample) -> bytes {
   if code == 'E' { format_elapsed_clock(s.wall_ns) }
   else if code == 'e' { format_seconds(s.wall_ns) }
@@ -48,6 +62,7 @@ fn format_specifier(code: u8, cmd: bytes, s: sample) -> bytes {
   else if code == 'S' { format_seconds(s.sys_ns) }
   else if code == 'P' { cpu_percent_text(s) }
   else if code == 'M' { (s.peak_bytes / 1024).to_text() }
+  else if code == 'D' or code == 'K' or code == 'X' or code == 'p' or code == 't' { "0" }
   else if code == 'R' { s.minor_faults.to_text() }
   else if code == 'F' { s.major_faults.to_text() }
   else if code == 'W' { s.swaps.to_text() }
@@ -87,8 +102,8 @@ test format_gnu_pattern_expands_specifiers_and_escapes {
   let s = sample(wall_ns: 1250000000, user_ns: 1000000000, sys_ns: 200000000, peak_bytes: 16384,
     minor_faults: 9, major_faults: 1, swaps: 0, fs_inputs: 2, fs_outputs: 3,
     messages_sent: 0, messages_received: 0, signals: 0, voluntary_switches: 4, involuntary_switches: 5, status: 0);
-  format_gnu_pattern("%e %U %S %P %M %R %F %w %c %x\\t%%", "prog", s)
-    == "1.25 1.00 0.20 96% 16 9 1 4 5 0\t%\n"
+  format_gnu_pattern("%e %U %S %P %M %D %K %X %R %F %w %c %x\\t%%", "prog", s)
+    == "1.25 1.00 0.20 96% 16 0 0 0 9 1 4 5 0\t%\n"
 }
 
 fn format_posix(s: sample) -> bytes {
@@ -109,7 +124,12 @@ fn format_gnu_verbose(cmd: bytes, s: sample) -> bytes {
     ++ "\tSystem time (seconds): " ++ format_seconds(s.sys_ns) ++ "\n"
     ++ "\tPercent of CPU this job got: " ++ cpu_percent_text(s) ++ "\n"
     ++ "\tElapsed (wall clock) time (h:mm:ss or m:ss): " ++ format_elapsed_clock(s.wall_ns) ++ "\n"
+    ++ "\tAverage shared text size (kbytes): 0\n"
+    ++ "\tAverage unshared data size (kbytes): 0\n"
+    ++ "\tAverage stack size (kbytes): 0\n"
+    ++ "\tAverage total size (kbytes): 0\n"
     ++ "\tMaximum resident set size (kbytes): " ++ (s.peak_bytes / 1024).to_text() ++ "\n"
+    ++ "\tAverage resident set size (kbytes): 0\n"
     ++ "\tMajor (requiring I/O) page faults: " ++ s.major_faults.to_text() ++ "\n"
     ++ "\tMinor (reclaiming a frame) page faults: " ++ s.minor_faults.to_text() ++ "\n"
     ++ "\tVoluntary context switches: " ++ s.voluntary_switches.to_text() ++ "\n"
