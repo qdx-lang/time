@@ -23,20 +23,20 @@ fn collect_args(idx: i64, count: i64, acc: list[bytes]) -> list[bytes] using (ar
   else { collect_args(idx + 1, count, cons(head: arg(idx), tail: acc)) }
 }
 
-fn maybe_pin(pin_cpu: maybe[i64]) -> i64 using (io) {
+fn maybe_pin(pin_cpu: option[i64]) -> i64 using (io) {
   match pin_cpu {
-    missing() => 0,
-    found(core) => match pinned_to_cpu@std/sys/process(core) {
+    none() => 0,
+    some(core) => match pinned_to_cpu@std/sys/process(core) {
       ok(_) => 0,
       err(_) => panic("failed to pin to cpu " ++ core.to_text())
     }
   }
 }
 
-fn emit_report(text: bytes, output: maybe[bytes], append: bool, to_stderr: bool) -> i64 using (io) {
+fn emit_report(text: bytes, output: option[bytes], append: bool, to_stderr: bool) -> i64 using (io) {
   match output {
-    missing() => if to_stderr { print_error(text) } else { print(text) },
-    found(path) => {
+    none() => if to_stderr { print_error(text) } else { print(text) },
+    some(path) => {
       let existing = if append { read_file@std/io(path).unwrap_or("") } else { "" };
       write_file@std/io(path, existing ++ text, mode_plain@std/io).unwrap();
       0
@@ -126,14 +126,14 @@ fn median_sample(xs: list[sample]) -> sample {
     status: last_status(xs, 0))
 }
 
-fn cpu_note(pin_cpu: maybe[i64]) -> bytes {
+fn cpu_note(pin_cpu: option[i64]) -> bytes {
   match pin_cpu {
-    missing() => "",
-    found(core) => ", cpu " ++ core.to_text()
+    none() => "",
+    some(core) => ", cpu " ++ core.to_text()
   }
 }
 
-fn format_multi_summary(xs: list[sample], warmup: i64, pin_cpu: maybe[i64]) -> bytes {
+fn format_multi_summary(xs: list[sample], warmup: i64, pin_cpu: option[i64]) -> bytes {
   let wall = summarize(xs.mapped(|s| s.wall_ns));
   let user = summarize(xs.mapped(|s| s.user_ns));
   let sys = summarize(xs.mapped(|s| s.sys_ns));
@@ -232,11 +232,11 @@ fn execute_run(opts: run_options) -> i64 using (io) {
       1
     },
     cons(raw_prog, args) => match resolve_command(raw_prog) {
-      missing() => {
+      none() => {
         print_error("time: cannot run " ++ raw_prog ++ ": No such file or directory\n");
         127
       },
-      found(program) => {
+      some(program) => {
         maybe_pin(opts.pin_cpu);
         let w_err = run_warmups(opts.warmup, program, args, opts.silent);
         if w_err != 0 { w_err } else {
@@ -248,12 +248,12 @@ fn execute_run(opts: run_options) -> i64 using (io) {
               let med = median_sample(xs);
               let notice = status_notice(med.status, opts.quiet);
               let chosen_fmt = match opts.format {
-                found(f) => found(value: f),
-                missing() => if opts.verbose or opts.portability { missing() } else { env_var("TIME") }
+                some(f) => some(value: f),
+                none() => if opts.verbose or opts.portability { none() } else { env_var("TIME") }
               };
               let body = match chosen_fmt {
-                found(pattern) => format_gnu_pattern(pattern, cmd_text, med),
-                missing() =>
+                some(pattern) => format_gnu_pattern(pattern, cmd_text, med),
+                none() =>
                   if opts.verbose { format_gnu_verbose(cmd_text, med) }
                   else if opts.portability { format_posix(med) }
                   else if xs.len() > 1 { format_multi_summary(xs, opts.warmup, opts.pin_cpu) }
@@ -277,10 +277,10 @@ fn execute_compare(opts: compare_options) -> i64 using (io) {
     cons(raw_a, aa) => match parts_b {
       nil() => { print_error("time: command B is empty\n"); 1 },
       cons(raw_b, ab) => match resolve_command(raw_a) {
-        missing() => { print_error("time: cannot run " ++ raw_a ++ ": No such file or directory\n"); 127 },
-        found(pa) => match resolve_command(raw_b) {
-          missing() => { print_error("time: cannot run " ++ raw_b ++ ": No such file or directory\n"); 127 },
-          found(pb) => {
+        none() => { print_error("time: cannot run " ++ raw_a ++ ": No such file or directory\n"); 127 },
+        some(pa) => match resolve_command(raw_b) {
+          none() => { print_error("time: cannot run " ++ raw_b ++ ": No such file or directory\n"); 127 },
+          some(pb) => {
             maybe_pin(opts.pin_cpu);
             let n = if opts.runs < 1 { 1 } else { opts.runs };
             let w_err = warmup_pairs(opts.warmup, pa, aa, pb, ab, opts.silent);
