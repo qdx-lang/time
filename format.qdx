@@ -1,18 +1,3 @@
-fn repeat_spaces(n: i64, acc: bytes) -> bytes {
-  if n <= 0 { acc } else { repeat_spaces(n - 1, acc ++ " ") }
-}
-
-fn pad_left(text: bytes, width: i64) -> bytes {
-  if text.len() >= width { text } else { repeat_spaces(width - text.len(), "") ++ text }
-}
-
-fn pad_right(text: bytes, width: i64) -> bytes {
-  if text.len() >= width { text } else { text ++ repeat_spaces(width - text.len(), "") }
-}
-test pad_aligns_left_and_right {
-  pad_left("hi", 5) == "   hi" and pad_right("hi", 5) == "hi   "
-}
-
 fn format_commas_pos(text: bytes) -> bytes {
   let n = text.len();
   if n <= 3 { text }
@@ -93,7 +78,7 @@ test format_delta_pct_formats_signed_percent {
 
 fn format_ci(ci: ratio_ci) -> bytes {
   if ci.lo_ppm <= 0 { "-" }
-  else { "[" ++ format_fixed(ci.lo_ppm, ratio_scale, 3) ++ ", " ++ format_fixed(ci.hi_ppm, ratio_scale, 3) ++ "]" }
+  else { format("[{}, {}]", format_fixed(ci.lo_ppm, ratio_scale, 3), format_fixed(ci.hi_ppm, ratio_scale, 3)) }
 }
 
 fn verdict_of(ci: ratio_ci, low_word: bytes, high_word: bytes) -> bytes {

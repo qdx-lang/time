@@ -2,10 +2,6 @@ const system_page_size = 4096
 
 const default_gnu_format = "%Uuser %Ssystem %Eelapsed %PCPU (%Xavgtext+%Davgdata %Mmaxresident)k\n%Iinputs+%Ooutputs (%Fmajor+%Rminor)pagefaults %Wswaps"
 
-fn two_digits(n: i64) -> bytes {
-  if n < 10 { "0" ++ n.to_text() } else { n.to_text() }
-}
-
 fn format_elapsed_clock(ns: i64) -> bytes {
   let centis = (ns + 5000000) / 10000000;
   let total_secs = centis / 100;
@@ -14,9 +10,9 @@ fn format_elapsed_clock(ns: i64) -> bytes {
   let mins = (total_secs % 3600) / 60;
   let secs = total_secs % 60;
   if hours > 0 {
-    hours.to_text() ++ ":" ++ two_digits(mins) ++ ":" ++ two_digits(secs) ++ "." ++ two_digits(cc)
+    format("{hours}:{mins:02}:{secs:02}.{cc:02}")
   } else {
-    mins.to_text() ++ ":" ++ two_digits(secs) ++ "." ++ two_digits(cc)
+    format("{mins}:{secs:02}.{cc:02}")
   }
 }
 test format_elapsed_clock_matches_gnu_time {
@@ -45,8 +41,8 @@ test cpu_percent_text_computes_rounded_percent {
 
 fn status_notice(status: i64, quiet: bool) -> bytes {
   if quiet or status == 0 { "" }
-  else if status > 128 { "Command terminated by signal " ++ (status - 128).to_text() ++ "\n" }
-  else { "Command exited with non-zero status " ++ status.to_text() ++ "\n" }
+  else if status > 128 { format("Command terminated by signal {}\n", status - 128) }
+  else { format("Command exited with non-zero status {status}\n") }
 }
 test status_notice_reports_exit_and_signal_unless_quiet {
   status_notice(0, false) == ""
@@ -107,9 +103,7 @@ test format_gnu_pattern_expands_specifiers_and_escapes {
 }
 
 fn format_posix(s: sample) -> bytes {
-  "real " ++ format_seconds(s.wall_ns) ++ "\n"
-    ++ "user " ++ format_seconds(s.user_ns) ++ "\n"
-    ++ "sys " ++ format_seconds(s.sys_ns) ++ "\n"
+  format("real {}\nuser {}\nsys {}\n", format_seconds(s.wall_ns), format_seconds(s.user_ns), format_seconds(s.sys_ns))
 }
 test format_posix_matches_posix_lines {
   let s = sample(wall_ns: 250000000, user_ns: 200000000, sys_ns: 50000000, peak_bytes: 0,
@@ -119,27 +113,31 @@ test format_posix_matches_posix_lines {
 }
 
 fn format_gnu_verbose(cmd: bytes, s: sample) -> bytes {
-  "\tCommand being timed: \"" ++ cmd ++ "\"\n"
-    ++ "\tUser time (seconds): " ++ format_seconds(s.user_ns) ++ "\n"
-    ++ "\tSystem time (seconds): " ++ format_seconds(s.sys_ns) ++ "\n"
-    ++ "\tPercent of CPU this job got: " ++ cpu_percent_text(s) ++ "\n"
-    ++ "\tElapsed (wall clock) time (h:mm:ss or m:ss): " ++ format_elapsed_clock(s.wall_ns) ++ "\n"
-    ++ "\tAverage shared text size (kbytes): 0\n"
-    ++ "\tAverage unshared data size (kbytes): 0\n"
-    ++ "\tAverage stack size (kbytes): 0\n"
-    ++ "\tAverage total size (kbytes): 0\n"
-    ++ "\tMaximum resident set size (kbytes): " ++ (s.peak_bytes / 1024).to_text() ++ "\n"
-    ++ "\tAverage resident set size (kbytes): 0\n"
-    ++ "\tMajor (requiring I/O) page faults: " ++ s.major_faults.to_text() ++ "\n"
-    ++ "\tMinor (reclaiming a frame) page faults: " ++ s.minor_faults.to_text() ++ "\n"
-    ++ "\tVoluntary context switches: " ++ s.voluntary_switches.to_text() ++ "\n"
-    ++ "\tInvoluntary context switches: " ++ s.involuntary_switches.to_text() ++ "\n"
-    ++ "\tSwaps: " ++ s.swaps.to_text() ++ "\n"
-    ++ "\tFile system inputs: " ++ s.fs_inputs.to_text() ++ "\n"
-    ++ "\tFile system outputs: " ++ s.fs_outputs.to_text() ++ "\n"
-    ++ "\tSocket messages sent: " ++ s.messages_sent.to_text() ++ "\n"
-    ++ "\tSocket messages received: " ++ s.messages_received.to_text() ++ "\n"
-    ++ "\tSignals delivered: " ++ s.signals.to_text() ++ "\n"
-    ++ "\tPage size (bytes): " ++ system_page_size.to_text() ++ "\n"
-    ++ "\tExit status: " ++ s.status.to_text() ++ "\n"
+  format(
+    "\tCommand being timed: \"{cmd}\"\n"
+      ++ "\tUser time (seconds): {}\n"
+      ++ "\tSystem time (seconds): {}\n"
+      ++ "\tPercent of CPU this job got: {}\n"
+      ++ "\tElapsed (wall clock) time (h:mm:ss or m:ss): {}\n"
+      ++ "\tAverage shared text size (kbytes): 0\n"
+      ++ "\tAverage unshared data size (kbytes): 0\n"
+      ++ "\tAverage stack size (kbytes): 0\n"
+      ++ "\tAverage total size (kbytes): 0\n"
+      ++ "\tMaximum resident set size (kbytes): {}\n"
+      ++ "\tAverage resident set size (kbytes): 0\n"
+      ++ "\tMajor (requiring I/O) page faults: {}\n"
+      ++ "\tMinor (reclaiming a frame) page faults: {}\n"
+      ++ "\tVoluntary context switches: {}\n"
+      ++ "\tInvoluntary context switches: {}\n"
+      ++ "\tSwaps: {}\n"
+      ++ "\tFile system inputs: {}\n"
+      ++ "\tFile system outputs: {}\n"
+      ++ "\tSocket messages sent: {}\n"
+      ++ "\tSocket messages received: {}\n"
+      ++ "\tSignals delivered: {}\n"
+      ++ "\tPage size (bytes): {system_page_size}\n"
+      ++ "\tExit status: {}\n",
+    format_seconds(s.user_ns), format_seconds(s.sys_ns), cpu_percent_text(s), format_elapsed_clock(s.wall_ns),
+    s.peak_bytes / 1024, s.major_faults, s.minor_faults, s.voluntary_switches, s.involuntary_switches,
+    s.swaps, s.fs_inputs, s.fs_outputs, s.messages_sent, s.messages_received, s.signals, s.status)
 }
