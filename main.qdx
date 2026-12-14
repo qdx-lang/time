@@ -26,7 +26,7 @@ fn collect_args(idx: i64, count: i64, acc: list[bytes]) -> list[bytes] using (ar
 fn maybe_pin(pin_cpu: option[i64]) -> i64 using (io) {
   match pin_cpu {
     none() => 0,
-    some(core) => match pinned_to_cpu@std/sys/process(core) {
+    some(core) => match pin_to_cpu@std/process(core) {
       ok(_) => 0,
       err(_) => panic("failed to pin to cpu {core}")
     }
@@ -52,9 +52,10 @@ fn join_args(xs: list[bytes], acc: bytes) -> bytes {
 }
 
 fn measure_once(program: bytes, args: list[bytes], silent: bool) -> result[sample, i64] using (io) {
-  let sink = if silent { "/dev/null" } else { "" };
+  let stream = if silent { null@std/process() } else { inherit@std/process() };
+  let cmd = command_of@std/process(program, args) with { stdout: stream, stderr: stream };
   let t0 = monotonic_nanoseconds@std/sys/clock();
-  match run_program_measured@std/process(program, args, sink, sink) {
+  match cmd.measure() {
     err(e) => {
       print_error("time: cannot run {program}: {e}");
       err(error: 126)
